@@ -2,6 +2,7 @@ import os
 import json
 import asyncio
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Sequence
 
@@ -25,7 +26,6 @@ from autogen_agentchat.conditions import (
 )
 from autogen_agentchat.messages import BaseAgentEvent, BaseChatMessage
 from autogen_core.memory import ListMemory, MemoryContent, MemoryMimeType
-from autogen_core.model_context import BufferedChatCompletionContext
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 from autogen_ext.code_executors.local import LocalCommandLineCodeExecutor
 
@@ -46,15 +46,22 @@ app.add_middleware(
 class Query(BaseModel):
     input: str
 
-def get_model_client() -> OpenAIChatCompletionClient:
+CANDIDATE_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
+
+def get_model_client(model_name: str = "gemini-3.1-flash-lite") -> OpenAIChatCompletionClient:
     api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY environment variable is not set.")
     api_key = api_key.strip()
     return OpenAIChatCompletionClient(
-        model="gemini-3.1-flash-lite",
+        model=model_name,
         api_key=api_key,
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        max_retries=3,
         model_info={
             "vision": True,
             "function_calling": True,
@@ -63,6 +70,28 @@ def get_model_client() -> OpenAIChatCompletionClient:
             "structured_output": True,
         },
     )
+
+async def run_with_fallback(runner_fn):
+    last_err = None
+    for model_name in CANDIDATE_MODELS:
+        client = get_model_client(model_name)
+        try:
+            return await runner_fn(client)
+        except Exception as e:
+            last_err = e
+            traceback.print_exc()
+            err_str = str(e)
+            # Retry next model if model name is unsupported or temporarily overloaded (503/429)
+            if any(code in err_str for code in ["404", "400", "503", "429", "not found", "UNAVAILABLE"]):
+                await asyncio.sleep(1.5)
+                continue
+            raise
+        finally:
+            try:
+                await client.close()
+            except Exception:
+                pass
+    raise last_err
 
 def extract_final_text(result) -> str:
     if not result or not getattr(result, "messages", None):
@@ -118,637 +147,648 @@ def get_weather(city: str) -> str:
     )
 
 # ==========================================
-# 01. RESEARCH ASSISTANT (AssistantAgent + Tools + reflect_on_tool_use)
+# 01. RESEARCH ASSISTANT
 # ==========================================
 @app.post("/autogen/agent1")
 async def autogen_agent1(q: Query):
-    client = get_model_client()
     try:
-        research_agent = AssistantAgent(
-            name="research_agent",
-            model_client=client,
-            tools=[web_search, calculator],
-            reflect_on_tool_use=True,
-            system_message=(
-                "You are a Research Assistant. Use web_search to find facts with URLs, "
-                "use calculator for exact ratios/differences, and give a concise answer with sources shown."
-            ),
-        )
-        result = await research_agent.run(task=q.input)
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+        async def _run(client):
+            research_agent = AssistantAgent(
+                name="research_agent",
+                model_client=client,
+                tools=[web_search, calculator],
+                reflect_on_tool_use=True,
+                system_message=(
+                    "You are a Research Assistant. Use web_search to find facts with URLs, "
+                    "use calculator for exact ratios/differences, and give a concise answer with sources shown."
+                ),
+            )
+            result = await research_agent.run(task=q.input)
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 02. WRITER AND CRITIC LOOP (RoundRobinGroupChat + Stop Rule)
+# 02. WRITER AND CRITIC LOOP
 # ==========================================
 @app.post("/autogen/agent2")
 async def autogen_agent2(q: Query):
-    client = get_model_client()
     try:
-        writer = AssistantAgent(
-            name="writer",
-            model_client=client,
-            system_message="You are a skilled writer. Write a crisp, engaging draft matching the user's request and revise based on critic feedback.",
-        )
-        critic = AssistantAgent(
-            name="critic",
-            model_client=client,
-            system_message=(
-                "You are an editor/critic. Review the writer's draft for clarity, punchiness, and word count. "
-                "If it needs changes, give brief actionable feedback. Once satisfied, output the final approved draft followed by APPROVE."
-            ),
-        )
-        termination = TextMentionTermination("APPROVE") | MaxMessageTermination(6)
-        team = RoundRobinGroupChat([writer, critic], termination_condition=termination)
-        result = await team.run(task=q.input)
+        async def _run(client):
+            writer = AssistantAgent(
+                name="writer",
+                model_client=client,
+                system_message="You are a skilled writer. Write a crisp, engaging draft matching the user's request and revise based on critic feedback.",
+            )
+            critic = AssistantAgent(
+                name="critic",
+                model_client=client,
+                system_message=(
+                    "You are an editor/critic. Review the writer's draft for clarity, punchiness, and word count. "
+                    "If it needs changes, give brief actionable feedback. Once satisfied, output the final approved draft followed by APPROVE."
+                ),
+            )
+            termination = TextMentionTermination("APPROVE") | MaxMessageTermination(6)
+            team = RoundRobinGroupChat([writer, critic], termination_condition=termination)
+            result = await team.run(task=q.input)
 
-        # Return the writer's latest draft cleanly
-        for msg in reversed(result.messages):
-            if getattr(msg, "source", "") == "writer" and isinstance(msg.content, str):
-                return {"output": msg.content.strip()}
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            for msg in reversed(result.messages):
+                if getattr(msg, "source", "") == "writer" and isinstance(msg.content, str):
+                    return msg.content.strip()
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 03. TRIP PLANNER WITH MEMORY & REVIEW (RoundRobin + Tool + ListMemory)
+# 03. TRIP PLANNER WITH MEMORY & REVIEW
 # ==========================================
 @app.post("/autogen/agent3")
 async def autogen_agent3(q: Query):
-    client = get_model_client()
     try:
-        preferences_memory = ListMemory(name="preferences")
-        await preferences_memory.add(
-            MemoryContent(
-                content="Traveler preferences: prefers walkable neighborhoods, authentic local food spots, and balanced pacing.",
-                mime_type=MemoryMimeType.TEXT,
+        async def _run(client):
+            preferences_memory = ListMemory(name="preferences")
+            await preferences_memory.add(
+                MemoryContent(
+                    content="Traveler preferences: prefers walkable neighborhoods, authentic local food spots, and balanced pacing.",
+                    mime_type=MemoryMimeType.TEXT,
+                )
             )
-        )
-        planner = AssistantAgent(
-            name="planner",
-            model_client=client,
-            tools=[get_weather],
-            memory=[preferences_memory],
-            reflect_on_tool_use=True,
-            system_message=(
-                "You are a Trip Planner. Always call get_weather for the destination first, "
-                "apply stored traveler preferences, and produce a structured day-by-day itinerary."
-            ),
-        )
-        reviewer = AssistantAgent(
-            name="reviewer",
-            model_client=client,
-            system_message=(
-                "Verify the itinerary accounts for the weather forecast and budget. "
-                "When complete, say APPROVE."
-            ),
-        )
-        termination = TextMentionTermination("APPROVE") | MaxMessageTermination(5)
-        team = RoundRobinGroupChat([planner, reviewer], termination_condition=termination)
-        result = await team.run(task=q.input)
+            planner = AssistantAgent(
+                name="planner",
+                model_client=client,
+                tools=[get_weather],
+                memory=[preferences_memory],
+                reflect_on_tool_use=True,
+                system_message=(
+                    "You are a Trip Planner. Always call get_weather for the destination first, "
+                    "apply stored traveler preferences, and produce a structured day-by-day itinerary."
+                ),
+            )
+            reviewer = AssistantAgent(
+                name="reviewer",
+                model_client=client,
+                system_message=(
+                    "Verify the itinerary accounts for the weather forecast and budget. "
+                    "When complete, say APPROVE."
+                ),
+            )
+            termination = TextMentionTermination("APPROVE") | MaxMessageTermination(5)
+            team = RoundRobinGroupChat([planner, reviewer], termination_condition=termination)
+            result = await team.run(task=q.input)
 
-        for msg in reversed(result.messages):
-            if getattr(msg, "source", "") == "planner" and isinstance(msg.content, str):
-                return {"output": msg.content.strip()}
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            for msg in reversed(result.messages):
+                if getattr(msg, "source", "") == "planner" and isinstance(msg.content, str):
+                    return msg.content.strip()
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 04. DATA ANALYST THAT RUNS ITS OWN CODE (CodeExecutorAgent)
+# 04. DATA ANALYST THAT RUNS ITS OWN CODE
 # ==========================================
 @app.post("/autogen/agent4")
 async def autogen_agent4(q: Query):
-    client = get_model_client()
     work_dir = tempfile.mkdtemp(dir="/tmp")
     executor = LocalCommandLineCodeExecutor(work_dir=work_dir)
     try:
-        coder = AssistantAgent(
-            name="coder",
-            model_client=client,
-            system_message=(
-                "You are a Python Data Analyst. Write a single self-contained ```python code block "
-                "using only Python's standard library (csv, statistics, io) to compute the exact numbers requested. "
-                "Print all computed figures clearly."
-            ),
-        )
-        code_runner = CodeExecutorAgent(
-            name="code_runner",
-            code_executor=executor,
-        )
-        analyst = AssistantAgent(
-            name="analyst",
-            model_client=client,
-            system_message=(
-                "Read the executed code output and write a clear, plain-English summary with the verified numbers. "
-                "End your response with DONE."
-            ),
-        )
-        termination = TextMentionTermination("DONE") | MaxMessageTermination(6)
-        team = RoundRobinGroupChat([coder, code_runner, analyst], termination_condition=termination)
-        result = await team.run(task=q.input)
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+        async def _run(client):
+            coder = AssistantAgent(
+                name="coder",
+                model_client=client,
+                system_message=(
+                    "You are a Python Data Analyst. Write a single self-contained ```python code block "
+                    "using only Python's standard library (csv, statistics, io) to compute the exact numbers requested. "
+                    "Print all computed figures clearly."
+                ),
+            )
+            code_runner = CodeExecutorAgent(
+                name="code_runner",
+                code_executor=executor,
+            )
+            analyst = AssistantAgent(
+                name="analyst",
+                model_client=client,
+                system_message=(
+                    "Read the executed code output and write a clear, plain-English summary with the verified numbers. "
+                    "End your response with DONE."
+                ),
+            )
+            termination = TextMentionTermination("DONE") | MaxMessageTermination(6)
+            team = RoundRobinGroupChat([coder, code_runner, analyst], termination_condition=termination)
+            result = await team.run(task=q.input)
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 05. CUSTOMER SUPPORT DESK (Swarm + Handoffs + ListMemory)
+# 05. CUSTOMER SUPPORT DESK
 # ==========================================
 @app.post("/autogen/agent5")
 async def autogen_agent5(q: Query):
-    client = get_model_client()
     try:
-        orders_db = {
-            "A-1042": "Shipped via Express Courier; arriving tomorrow by 5 PM.",
-            "A-1043": "Processing at warehouse; scheduled to ship today.",
-            "A-1044": "Delivered on Tuesday.",
-        }
+        async def _run(client):
+            orders_db = {
+                "A-1042": "Shipped via Express Courier; arriving tomorrow by 5 PM.",
+                "A-1043": "Processing at warehouse; scheduled to ship today.",
+                "A-1044": "Delivered on Tuesday.",
+            }
 
-        def lookup_order(order_id: str) -> str:
-            """Look up order status by order ID (e.g., A-1042)."""
-            return orders_db.get(order_id.strip().upper(), f"Order {order_id}: Located in system, currently in transit.")
+            def lookup_order(order_id: str) -> str:
+                """Look up order status by order ID (e.g., A-1042)."""
+                return orders_db.get(order_id.strip().upper(), f"Order {order_id}: Located in system, currently in transit.")
 
-        def issue_refund(order_id: str, reason: str) -> str:
-            """Stage a refund request for approval."""
-            return f"Refund request staged for order {order_id} (Reason: {reason}). Pending final human sign-off."
+            def issue_refund(order_id: str, reason: str) -> str:
+                """Stage a refund request for approval."""
+                return f"Refund request staged for order {order_id} (Reason: {reason}). Pending final human sign-off."
 
-        faq_memory = ListMemory(name="faq_memory")
-        await faq_memory.add(
-            MemoryContent(
-                content="FAQ Policy: Standard shipping takes 2-4 business days. Password resets are available under Account Settings -> Security. Refunds are processed within 3-5 business days after approval.",
-                mime_type=MemoryMimeType.TEXT,
+            faq_memory = ListMemory(name="faq_memory")
+            await faq_memory.add(
+                MemoryContent(
+                    content="FAQ Policy: Standard shipping takes 2-4 business days. Password resets are available under Account Settings -> Security. Refunds are processed within 3-5 business days after approval.",
+                    mime_type=MemoryMimeType.TEXT,
+                )
             )
-        )
 
-        triage = AssistantAgent(
-            name="triage",
-            model_client=client,
-            handoffs=["orders_agent", "faq_agent", "refund_agent"],
-            system_message=(
-                "You are Support Triage. Transfer order tracking queries to orders_agent, "
-                "general policy/account questions to faq_agent, and refund requests to refund_agent."
-            ),
-        )
-        orders_agent = AssistantAgent(
-            name="orders_agent",
-            model_client=client,
-            tools=[lookup_order],
-            reflect_on_tool_use=True,
-            system_message="Check order status using lookup_order, reply helpfully to the customer, and end with TERMINATE.",
-        )
-        faq_agent = AssistantAgent(
-            name="faq_agent",
-            model_client=client,
-            memory=[faq_memory],
-            system_message="Answer customer FAQ/account questions using your memory, then end with TERMINATE.",
-        )
-        refund_agent = AssistantAgent(
-            name="refund_agent",
-            model_client=client,
-            tools=[issue_refund],
-            reflect_on_tool_use=True,
-            system_message="Stage the refund using issue_refund, inform the customer it awaits human approval, and end with TERMINATE.",
-        )
+            triage = AssistantAgent(
+                name="triage",
+                model_client=client,
+                handoffs=["orders_agent", "faq_agent", "refund_agent"],
+                system_message=(
+                    "You are Support Triage. Transfer order tracking queries to orders_agent, "
+                    "general policy/account questions to faq_agent, and refund requests to refund_agent."
+                ),
+            )
+            orders_agent = AssistantAgent(
+                name="orders_agent",
+                model_client=client,
+                tools=[lookup_order],
+                reflect_on_tool_use=True,
+                system_message="Check order status using lookup_order, reply helpfully to the customer, and end with TERMINATE.",
+            )
+            faq_agent = AssistantAgent(
+                name="faq_agent",
+                model_client=client,
+                memory=[faq_memory],
+                system_message="Answer customer FAQ/account questions using your memory, then end with TERMINATE.",
+            )
+            refund_agent = AssistantAgent(
+                name="refund_agent",
+                model_client=client,
+                tools=[issue_refund],
+                reflect_on_tool_use=True,
+                system_message="Stage the refund using issue_refund, inform the customer it awaits human approval, and end with TERMINATE.",
+            )
 
-        termination = TextMentionTermination("TERMINATE") | MaxMessageTermination(6)
-        team = Swarm([triage, orders_agent, faq_agent, refund_agent], termination_condition=termination)
-        result = await team.run(task=q.input)
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            termination = TextMentionTermination("TERMINATE") | MaxMessageTermination(6)
+            team = Swarm([triage, orders_agent, faq_agent, refund_agent], termination_condition=termination)
+            result = await team.run(task=q.input)
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 06. NEWSROOM DESK (SelectorGroupChat + Notes + Fact Checker)
+# 06. NEWSROOM DESK
 # ==========================================
 @app.post("/autogen/agent6")
 async def autogen_agent6(q: Query):
-    client = get_model_client()
     try:
-        notes_store = []
+        async def _run(client):
+            notes_store = []
 
-        def save_note(note: str) -> str:
-            """Save a verified fact or source note."""
-            notes_store.append(note)
-            return f"Saved note #{len(notes_store)}."
+            def save_note(note: str) -> str:
+                """Save a verified fact or source note."""
+                notes_store.append(note)
+                return f"Saved note #{len(notes_store)}."
 
-        def read_notes() -> str:
-            """Read all collected research notes."""
-            return "\n".join(notes_store) if notes_store else "No notes saved yet."
+            def read_notes() -> str:
+                """Read all collected research notes."""
+                return "\n".join(notes_store) if notes_store else "No notes saved yet."
 
-        searcher = AssistantAgent(
-            name="searcher",
-            description="Searches the web for recent news facts and sources.",
-            model_client=client,
-            tools=[web_search],
-            reflect_on_tool_use=True,
-            system_message="Search the web for facts and URLs about the topic.",
-        )
-        note_keeper = AssistantAgent(
-            name="note_keeper",
-            description="Saves and organizes key facts using save_note and read_notes.",
-            model_client=client,
-            tools=[save_note, read_notes],
-            reflect_on_tool_use=True,
-            system_message="Save key verified facts from the searcher using save_note.",
-        )
-        fact_checker = AssistantAgent(
-            name="fact_checker",
-            description="Verifies claims against gathered sources without inventing details.",
-            model_client=client,
-            system_message="Verify that all facts are supported by the gathered sources.",
-        )
-        writer = AssistantAgent(
-            name="writer",
-            description="Writes a concise, factual news brief from verified notes.",
-            model_client=client,
-            system_message="Write a crisp, factual news brief with sources based on the verified notes.",
-        )
-        editor = AssistantAgent(
-            name="editor",
-            description="Reviews and approves the final news brief.",
-            model_client=client,
-            system_message="Review the writer's news brief. If accurate and clear, output the polished brief followed by APPROVE.",
-        )
+            searcher = AssistantAgent(
+                name="searcher",
+                description="Searches the web for recent news facts and sources.",
+                model_client=client,
+                tools=[web_search],
+                reflect_on_tool_use=True,
+                system_message="Search the web for facts and URLs about the topic.",
+            )
+            note_keeper = AssistantAgent(
+                name="note_keeper",
+                description="Saves and organizes key facts using save_note and read_notes.",
+                model_client=client,
+                tools=[save_note, read_notes],
+                reflect_on_tool_use=True,
+                system_message="Save key verified facts from the searcher using save_note.",
+            )
+            fact_checker = AssistantAgent(
+                name="fact_checker",
+                description="Verifies claims against gathered sources without inventing details.",
+                model_client=client,
+                system_message="Verify that all facts are supported by the gathered sources.",
+            )
+            writer = AssistantAgent(
+                name="writer",
+                description="Writes a concise, factual news brief from verified notes.",
+                model_client=client,
+                system_message="Write a crisp, factual news brief with sources based on the verified notes.",
+            )
+            editor = AssistantAgent(
+                name="editor",
+                description="Reviews and approves the final news brief.",
+                model_client=client,
+                system_message="Review the writer's news brief. If accurate and clear, output the polished brief followed by APPROVE.",
+            )
 
-        def candidate_func(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> list[str]:
-            if not messages:
-                return ["searcher"]
-            last = messages[-1].source
-            if last == "user":
-                return ["searcher"]
-            if last == "searcher":
-                return ["note_keeper"]
-            if last == "note_keeper":
-                return ["fact_checker"]
-            if last == "fact_checker":
+            def candidate_func(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> list[str]:
+                if not messages:
+                    return ["searcher"]
+                last = messages[-1].source
+                if last == "user":
+                    return ["searcher"]
+                if last == "searcher":
+                    return ["note_keeper"]
+                if last == "note_keeper":
+                    return ["fact_checker"]
+                if last == "fact_checker":
+                    return ["writer"]
+                if last == "writer":
+                    return ["editor"]
                 return ["writer"]
-            if last == "writer":
-                return ["editor"]
-            return ["writer"]
 
-        termination = TextMentionTermination("APPROVE") | MaxMessageTermination(7)
-        team = SelectorGroupChat(
-            [searcher, note_keeper, fact_checker, writer, editor],
-            model_client=client,
-            candidate_func=candidate_func,
-            termination_condition=termination,
-        )
-        result = await team.run(task=q.input)
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            termination = TextMentionTermination("APPROVE") | MaxMessageTermination(7)
+            team = SelectorGroupChat(
+                [searcher, note_keeper, fact_checker, writer, editor],
+                model_client=client,
+                candidate_func=candidate_func,
+                termination_condition=termination,
+            )
+            result = await team.run(task=q.input)
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 07. CONTENT STUDIO (GraphFlow Parallel Fan-Out / Fan-In)
+# 07. CONTENT STUDIO
 # ==========================================
 @app.post("/autogen/agent7")
 async def autogen_agent7(q: Query):
-    client = get_model_client()
     try:
-        brand_memory = ListMemory(name="brand_voice")
-        await brand_memory.add(
-            MemoryContent(
-                content="Brand voice: clear, confident, practical, and benefit-focused.",
-                mime_type=MemoryMimeType.TEXT,
+        async def _run(client):
+            brand_memory = ListMemory(name="brand_voice")
+            await brand_memory.add(
+                MemoryContent(
+                    content="Brand voice: clear, confident, practical, and benefit-focused.",
+                    mime_type=MemoryMimeType.TEXT,
+                )
             )
-        )
 
-        researcher = AssistantAgent(
-            name="researcher",
-            model_client=client,
-            tools=[web_search],
-            memory=[brand_memory],
-            reflect_on_tool_use=True,
-            system_message="Research key facts and audience pain points for the campaign brief.",
-        )
-        copywriter = AssistantAgent(
-            name="copywriter",
-            model_client=client,
-            system_message="Write short, compelling blog/landing-page copy based on the brief and research.",
-        )
-        seo_strategist = AssistantAgent(
-            name="seo_strategist",
-            model_client=client,
-            system_message="Provide an SEO meta title, meta description, and 5 target keywords.",
-        )
-        social_writer = AssistantAgent(
-            name="social_writer",
-            model_client=client,
-            system_message="Write 2 engaging social media posts (LinkedIn and X) for the campaign.",
-        )
-        editor = AssistantAgent(
-            name="editor",
-            model_client=client,
-            system_message=(
-                "Combine the copywriter, SEO strategist, and social writer outputs into one unified, "
-                "polished Campaign Content Pack."
-            ),
-        )
+            researcher = AssistantAgent(
+                name="researcher",
+                model_client=client,
+                tools=[web_search],
+                memory=[brand_memory],
+                reflect_on_tool_use=True,
+                system_message="Research key facts and audience pain points for the campaign brief.",
+            )
+            copywriter = AssistantAgent(
+                name="copywriter",
+                model_client=client,
+                system_message="Write short, compelling blog/landing-page copy based on the brief and research.",
+            )
+            seo_strategist = AssistantAgent(
+                name="seo_strategist",
+                model_client=client,
+                system_message="Provide an SEO meta title, meta description, and 5 target keywords.",
+            )
+            social_writer = AssistantAgent(
+                name="social_writer",
+                model_client=client,
+                system_message="Write 2 engaging social media posts (LinkedIn and X) for the campaign.",
+            )
+            editor = AssistantAgent(
+                name="editor",
+                model_client=client,
+                system_message=(
+                    "Combine the copywriter, SEO strategist, and social writer outputs into one unified, "
+                    "polished Campaign Content Pack."
+                ),
+            )
 
-        builder = DiGraphBuilder()
-        builder.add_node(researcher).add_node(copywriter).add_node(seo_strategist).add_node(social_writer).add_node(editor)
-        # Parallel fan-out from researcher
-        builder.add_edge(researcher, copywriter)
-        builder.add_edge(researcher, seo_strategist)
-        builder.add_edge(researcher, social_writer)
-        # Fan-in to editor
-        builder.add_edge(copywriter, editor)
-        builder.add_edge(seo_strategist, editor)
-        builder.add_edge(social_writer, editor)
+            builder = DiGraphBuilder()
+            builder.add_node(researcher).add_node(copywriter).add_node(seo_strategist).add_node(social_writer).add_node(editor)
+            builder.add_edge(researcher, copywriter)
+            builder.add_edge(researcher, seo_strategist)
+            builder.add_edge(researcher, social_writer)
+            builder.add_edge(copywriter, editor)
+            builder.add_edge(seo_strategist, editor)
+            builder.add_edge(social_writer, editor)
 
-        flow = GraphFlow(
-            participants=builder.get_participants(),
-            graph=builder.build(),
-            termination_condition=MaxMessageTermination(10),
-        )
-        result = await flow.run(task=q.input)
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            flow = GraphFlow(
+                participants=builder.get_participants(),
+                graph=builder.build(),
+                termination_condition=MaxMessageTermination(10),
+            )
+            result = await flow.run(task=q.input)
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 08. COMPANY INTELLIGENCE BRIEF (SocietyOfMindAgent + Budget Guard)
+# 08. COMPANY INTELLIGENCE BRIEF
 # ==========================================
 @app.post("/autogen/agent8")
 async def autogen_agent8(q: Query):
-    client = get_model_client()
     try:
-        # Sub-team 1: Market Research Team
-        m_searcher = AssistantAgent(
-            name="market_searcher",
-            model_client=client,
-            tools=[web_search],
-            reflect_on_tool_use=True,
-            system_message="Search for the company's products, market position, and recent news.",
-        )
-        m_summariser = AssistantAgent(
-            name="market_summariser",
-            model_client=client,
-            system_message="Summarize market findings into 4 concise bullet points. Say DONE.",
-        )
-        market_team = RoundRobinGroupChat(
-            [m_searcher, m_summariser],
-            termination_condition=TextMentionTermination("DONE") | MaxMessageTermination(4),
-        )
-        market_som = SocietyOfMindAgent(
-            name="market_research_team",
-            team=market_team,
-            model_client=client,
-            description="Researches company products, positioning, and market news.",
-        )
+        async def _run(client):
+            m_searcher = AssistantAgent(
+                name="market_searcher",
+                model_client=client,
+                tools=[web_search],
+                reflect_on_tool_use=True,
+                system_message="Search for the company's products, market position, and recent news.",
+            )
+            m_summariser = AssistantAgent(
+                name="market_summariser",
+                model_client=client,
+                system_message="Summarize market findings into 4 concise bullet points. Say DONE.",
+            )
+            market_team = RoundRobinGroupChat(
+                [m_searcher, m_summariser],
+                termination_condition=TextMentionTermination("DONE") | MaxMessageTermination(4),
+            )
+            market_som = SocietyOfMindAgent(
+                name="market_research_team",
+                team=market_team,
+                model_client=client,
+                description="Researches company products, positioning, and market news.",
+            )
 
-        # Sub-team 2: Financials Team
-        f_collector = AssistantAgent(
-            name="numbers_collector",
-            model_client=client,
-            tools=[web_search],
-            reflect_on_tool_use=True,
-            system_message="Find public revenue, valuation, or growth metrics for the company.",
-        )
-        f_analyst = AssistantAgent(
-            name="ratio_analyst",
-            model_client=client,
-            tools=[calculator],
-            reflect_on_tool_use=True,
-            system_message="Analyze key financial figures using calculator if needed. Say DONE.",
-        )
-        fin_team = RoundRobinGroupChat(
-            [f_collector, f_analyst],
-            termination_condition=TextMentionTermination("DONE") | MaxMessageTermination(4),
-        )
-        fin_som = SocietyOfMindAgent(
-            name="financials_team",
-            team=fin_team,
-            model_client=client,
-            description="Gathers and analyzes company financial figures.",
-        )
+            f_collector = AssistantAgent(
+                name="numbers_collector",
+                model_client=client,
+                tools=[web_search],
+                reflect_on_tool_use=True,
+                system_message="Find public revenue, valuation, or growth metrics for the company.",
+            )
+            f_analyst = AssistantAgent(
+                name="ratio_analyst",
+                model_client=client,
+                tools=[calculator],
+                reflect_on_tool_use=True,
+                system_message="Analyze key financial figures using calculator if needed. Say DONE.",
+            )
+            fin_team = RoundRobinGroupChat(
+                [f_collector, f_analyst],
+                termination_condition=TextMentionTermination("DONE") | MaxMessageTermination(4),
+            )
+            fin_som = SocietyOfMindAgent(
+                name="financials_team",
+                team=fin_team,
+                model_client=client,
+                description="Gathers and analyzes company financial figures.",
+            )
 
-        skeptic = AssistantAgent(
-            name="skeptic",
-            model_client=client,
-            description="Challenges unverified claims and highlights key risks.",
-            system_message="Review the market and financial notes, flag any assumptions or risks, and note verified facts.",
-        )
-        brief_writer = AssistantAgent(
-            name="brief_writer",
-            model_client=client,
-            description="Writes the final one-page Company Intelligence Brief.",
-            system_message="Compile a clean, one-page Company Intelligence Brief incorporating the market, financial, and risk insights. End with APPROVE.",
-        )
+            skeptic = AssistantAgent(
+                name="skeptic",
+                model_client=client,
+                description="Challenges unverified claims and highlights key risks.",
+                system_message="Review the market and financial notes, flag any assumptions or risks, and note verified facts.",
+            )
+            brief_writer = AssistantAgent(
+                name="brief_writer",
+                model_client=client,
+                description="Writes the final one-page Company Intelligence Brief.",
+                system_message="Compile a clean, one-page Company Intelligence Brief incorporating the market, financial, and risk insights. End with APPROVE.",
+            )
 
-        def order_func(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> list[str]:
-            if not messages or messages[-1].source == "user":
-                return ["market_research_team"]
-            last = messages[-1].source
-            if last == "market_research_team":
-                return ["financials_team"]
-            if last == "financials_team":
-                return ["skeptic"]
-            return ["brief_writer"]
+            def order_func(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> list[str]:
+                if not messages or messages[-1].source == "user":
+                    return ["market_research_team"]
+                last = messages[-1].source
+                if last == "market_research_team":
+                    return ["financials_team"]
+                if last == "financials_team":
+                    return ["skeptic"]
+                return ["brief_writer"]
 
-        termination = (
-            TextMentionTermination("APPROVE")
-            | TokenUsageTermination(max_total_tokens=25000)
-            | MaxMessageTermination(6)
-        )
-        orchestrator = SelectorGroupChat(
-            [market_som, fin_som, skeptic, brief_writer],
-            model_client=client,
-            candidate_func=order_func,
-            termination_condition=termination,
-        )
-        result = await orchestrator.run(task=f"Prepare a Company Intelligence Brief for: {q.input}")
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            termination = (
+                TextMentionTermination("APPROVE")
+                | TokenUsageTermination(max_total_tokens=25000)
+                | MaxMessageTermination(6)
+            )
+            orchestrator = SelectorGroupChat(
+                [market_som, fin_som, skeptic, brief_writer],
+                model_client=client,
+                candidate_func=order_func,
+                termination_condition=termination,
+            )
+            result = await orchestrator.run(task=f"Prepare a Company Intelligence Brief for: {q.input}")
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 09. FEATURE FACTORY (GraphFlow + CodeExecutor + State Persistence)
+# 09. FEATURE FACTORY
 # ==========================================
 @app.post("/autogen/agent9")
 async def autogen_agent9(q: Query):
-    client = get_model_client()
     work_dir = tempfile.mkdtemp(dir="/tmp")
     executor = LocalCommandLineCodeExecutor(work_dir=work_dir)
     try:
-        planner = AssistantAgent(
-            name="planner",
-            model_client=client,
-            system_message="Break down the feature request into function signature, edge cases, and test assertions.",
-        )
-        coder = AssistantAgent(
-            name="coder",
-            model_client=client,
-            system_message=(
-                "Write clean Python code implementing the feature AND assert tests in a single ```python code block "
-                "so it runs and verifies itself."
-            ),
-        )
-        test_runner = CodeExecutorAgent(
-            name="test_runner",
-            code_executor=executor,
-        )
-        security_reviewer = AssistantAgent(
-            name="security_reviewer",
-            model_client=client,
-            system_message="Check the code for security issues (e.g. eval/injection/unsafe inputs) and confirm test passage.",
-        )
-        doc_writer = AssistantAgent(
-            name="doc_writer",
-            model_client=client,
-            system_message="Output the final verified Python code, test results summary, and clean usage docstrings.",
-        )
+        async def _run(client):
+            planner = AssistantAgent(
+                name="planner",
+                model_client=client,
+                system_message="Break down the feature request into function signature, edge cases, and test assertions.",
+            )
+            coder = AssistantAgent(
+                name="coder",
+                model_client=client,
+                system_message=(
+                    "Write clean Python code implementing the feature AND assert tests in a single ```python code block "
+                    "so it runs and verifies itself."
+                ),
+            )
+            test_runner = CodeExecutorAgent(
+                name="test_runner",
+                code_executor=executor,
+            )
+            security_reviewer = AssistantAgent(
+                name="security_reviewer",
+                model_client=client,
+                system_message="Check the code for security issues (e.g. eval/injection/unsafe inputs) and confirm test passage.",
+            )
+            doc_writer = AssistantAgent(
+                name="doc_writer",
+                model_client=client,
+                system_message="Output the final verified Python code, test results summary, and clean usage docstrings.",
+            )
 
-        builder = DiGraphBuilder()
-        builder.add_node(planner).add_node(coder).add_node(test_runner).add_node(security_reviewer).add_node(doc_writer)
-        builder.add_edge(planner, coder)
-        builder.add_edge(coder, test_runner)
-        builder.add_edge(test_runner, security_reviewer)
-        builder.add_edge(security_reviewer, doc_writer)
+            builder = DiGraphBuilder()
+            builder.add_node(planner).add_node(coder).add_node(test_runner).add_node(security_reviewer).add_node(doc_writer)
+            builder.add_edge(planner, coder)
+            builder.add_edge(coder, test_runner)
+            builder.add_edge(test_runner, security_reviewer)
+            builder.add_edge(security_reviewer, doc_writer)
 
-        flow = GraphFlow(
-            participants=builder.get_participants(),
-            graph=builder.build(),
-            termination_condition=MaxMessageTermination(8),
-        )
-        result = await flow.run(task=q.input)
+            flow = GraphFlow(
+                participants=builder.get_participants(),
+                graph=builder.build(),
+                termination_condition=MaxMessageTermination(8),
+            )
+            result = await flow.run(task=q.input)
 
-        # Persist state snapshot to /tmp
-        state = await flow.save_state()
-        Path(work_dir, "feature_state.json").write_text(json.dumps(state, default=str), encoding="utf-8")
+            state = await flow.save_state()
+            Path(work_dir, "feature_state.json").write_text(json.dumps(state, default=str), encoding="utf-8")
 
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 # ==========================================
-# 10. AUTONOMOUS RESEARCH LAB (Orchestrator + Nested Teams + Hard Budget)
+# 10. AUTONOMOUS RESEARCH LAB
 # ==========================================
 @app.post("/autogen/agent10")
 async def autogen_agent10(q: Query):
-    client = get_model_client()
     work_dir = tempfile.mkdtemp(dir="/tmp")
     executor = LocalCommandLineCodeExecutor(work_dir=work_dir)
     try:
-        shared_notes = ListMemory(name="research_notes")
-        await shared_notes.add(
-            MemoryContent(
-                content="Lab protocol: Ground hypotheses in literature sources, test quantitatively via Python simulation, and include limitations.",
-                mime_type=MemoryMimeType.TEXT,
+        async def _run(client):
+            shared_notes = ListMemory(name="research_notes")
+            await shared_notes.add(
+                MemoryContent(
+                    content="Lab protocol: Ground hypotheses in literature sources, test quantitatively via Python simulation, and include limitations.",
+                    mime_type=MemoryMimeType.TEXT,
+                )
             )
-        )
 
-        # Team 1: Literature Team (SocietyOfMind)
-        lit_searcher = AssistantAgent(
-            name="lit_searcher",
-            model_client=client,
-            tools=[web_search],
-            reflect_on_tool_use=True,
-            system_message="Search for background literature and empirical findings on the research goal.",
-        )
-        hypothesis_agent = AssistantAgent(
-            name="hypothesis_agent",
-            model_client=client,
-            memory=[shared_notes],
-            system_message="Formulate a testable hypothesis based on the literature. Say DONE.",
-        )
-        lit_team = RoundRobinGroupChat(
-            [lit_searcher, hypothesis_agent],
-            termination_condition=TextMentionTermination("DONE") | MaxMessageTermination(4),
-        )
-        lit_som = SocietyOfMindAgent(
-            name="literature_team",
-            team=lit_team,
-            model_client=client,
-            description="Gathers background literature and forms a testable hypothesis.",
-        )
+            lit_searcher = AssistantAgent(
+                name="lit_searcher",
+                model_client=client,
+                tools=[web_search],
+                reflect_on_tool_use=True,
+                system_message="Search for background literature and empirical findings on the research goal.",
+            )
+            hypothesis_agent = AssistantAgent(
+                name="hypothesis_agent",
+                model_client=client,
+                memory=[shared_notes],
+                system_message="Formulate a testable hypothesis based on the literature. Say DONE.",
+            )
+            lit_team = RoundRobinGroupChat(
+                [lit_searcher, hypothesis_agent],
+                termination_condition=TextMentionTermination("DONE") | MaxMessageTermination(4),
+            )
+            lit_som = SocietyOfMindAgent(
+                name="literature_team",
+                team=lit_team,
+                model_client=client,
+                description="Gathers background literature and forms a testable hypothesis.",
+            )
 
-        # Team 2: Experiments Team (GraphFlow + CodeExecutor)
-        exp_coder = AssistantAgent(
-            name="experiment_coder",
-            model_client=client,
-            system_message=(
-                "Write a self-contained ```python benchmark/simulation script using standard library modules "
-                "(time, statistics, random) to test the hypothesis and print numerical metrics."
-            ),
-        )
-        exp_runner = CodeExecutorAgent(
-            name="experiment_runner",
-            code_executor=executor,
-        )
-        exp_analyst = AssistantAgent(
-            name="experiment_analyst",
-            model_client=client,
-            system_message="Summarize the quantitative experiment results from the executed script.",
-        )
-        exp_builder = DiGraphBuilder()
-        exp_builder.add_node(exp_coder).add_node(exp_runner).add_node(exp_analyst)
-        exp_builder.add_edge(exp_coder, exp_runner).add_edge(exp_runner, exp_analyst)
-        exp_flow = GraphFlow(
-            participants=exp_builder.get_participants(),
-            graph=exp_builder.build(),
-            termination_condition=MaxMessageTermination(5),
-        )
-        exp_som = SocietyOfMindAgent(
-            name="experiments_team",
-            team=exp_flow,
-            model_client=client,
-            description="Writes and executes a Python experiment to test the hypothesis.",
-        )
+            exp_coder = AssistantAgent(
+                name="experiment_coder",
+                model_client=client,
+                system_message=(
+                    "Write a self-contained ```python benchmark/simulation script using standard library modules "
+                    "(time, statistics, random) to test the hypothesis and print numerical metrics."
+                ),
+            )
+            exp_runner = CodeExecutorAgent(
+                name="experiment_runner",
+                code_executor=executor,
+            )
+            exp_analyst = AssistantAgent(
+                name="experiment_analyst",
+                model_client=client,
+                system_message="Summarize the quantitative experiment results from the executed script.",
+            )
+            exp_builder = DiGraphBuilder()
+            exp_builder.add_node(exp_coder).add_node(exp_runner).add_node(exp_analyst)
+            exp_builder.add_edge(exp_coder, exp_runner).add_edge(exp_runner, exp_analyst)
+            exp_flow = GraphFlow(
+                participants=exp_builder.get_participants(),
+                graph=exp_builder.build(),
+                termination_condition=MaxMessageTermination(5),
+            )
+            exp_som = SocietyOfMindAgent(
+                name="experiments_team",
+                team=exp_flow,
+                model_client=client,
+                description="Writes and executes a Python experiment to test the hypothesis.",
+            )
 
-        # Team 3: Review & Paper Team (RoundRobin)
-        critic = AssistantAgent(
-            name="critic",
-            model_client=client,
-            system_message="Critique the methodology, sample size, and conclusions objectively.",
-        )
-        paper_writer = AssistantAgent(
-            name="paper_writer",
-            model_client=client,
-            system_message=(
-                "Write a structured Research Draft (Abstract, Hypothesis, Literature Context, Experiment Results, Limitations, Conclusion). "
-                "End with APPROVE."
-            ),
-        )
-        review_team = RoundRobinGroupChat(
-            [critic, paper_writer],
-            termination_condition=TextMentionTermination("APPROVE") | MaxMessageTermination(4),
-        )
-        review_som = SocietyOfMindAgent(
-            name="review_team",
-            team=review_team,
-            model_client=client,
-            description="Reviews findings and drafts the final research paper.",
-        )
+            critic = AssistantAgent(
+                name="critic",
+                model_client=client,
+                system_message="Critique the methodology, sample size, and conclusions objectively.",
+            )
+            paper_writer = AssistantAgent(
+                name="paper_writer",
+                model_client=client,
+                system_message=(
+                    "Write a structured Research Draft (Abstract, Hypothesis, Literature Context, Experiment Results, Limitations, Conclusion). "
+                    "End with APPROVE."
+                ),
+            )
+            review_team = RoundRobinGroupChat(
+                [critic, paper_writer],
+                termination_condition=TextMentionTermination("APPROVE") | MaxMessageTermination(4),
+            )
+            review_som = SocietyOfMindAgent(
+                name="review_team",
+                team=review_team,
+                model_client=client,
+                description="Reviews findings and drafts the final research paper.",
+            )
 
-        def lab_router(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> list[str]:
-            if not messages or messages[-1].source == "user":
-                return ["literature_team"]
-            last = messages[-1].source
-            if last == "literature_team":
-                return ["experiments_team"]
-            return ["review_team"]
+            def lab_router(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> list[str]:
+                if not messages or messages[-1].source == "user":
+                    return ["literature_team"]
+                last = messages[-1].source
+                if last == "literature_team":
+                    return ["experiments_team"]
+                return ["review_team"]
 
-        termination = (
-            TextMentionTermination("APPROVE")
-            | TokenUsageTermination(max_total_tokens=30000)
-            | MaxMessageTermination(5)
-        )
-        orchestrator = SelectorGroupChat(
-            [lit_som, exp_som, review_som],
-            model_client=client,
-            candidate_func=lab_router,
-            termination_condition=termination,
-        )
-        result = await orchestrator.run(task=q.input)
+            termination = (
+                TextMentionTermination("APPROVE")
+                | TokenUsageTermination(max_total_tokens=30000)
+                | MaxMessageTermination(5)
+            )
+            orchestrator = SelectorGroupChat(
+                [lit_som, exp_som, review_som],
+                model_client=client,
+                candidate_func=lab_router,
+                termination_condition=termination,
+            )
+            result = await orchestrator.run(task=q.input)
 
-        state = await orchestrator.save_state()
-        Path(work_dir, "lab_state.json").write_text(json.dumps(state, default=str), encoding="utf-8")
+            state = await orchestrator.save_state()
+            Path(work_dir, "lab_state.json").write_text(json.dumps(state, default=str), encoding="utf-8")
 
-        return {"output": extract_final_text(result)}
-    finally:
-        await client.close()
+            return extract_final_text(result)
+
+        return {"output": await run_with_fallback(_run)}
+    except Exception as e:
+        return {"output": f"Error: {str(e)}"}
 
 if __name__ == "__main__":
     import uvicorn
