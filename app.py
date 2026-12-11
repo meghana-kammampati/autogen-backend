@@ -3,6 +3,7 @@ import json
 import asyncio
 import tempfile
 import traceback
+import urllib.request
 from pathlib import Path
 from typing import Sequence
 
@@ -46,22 +47,36 @@ app.add_middleware(
 class Query(BaseModel):
     input: str
 
-CANDIDATE_MODELS = [
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-]
+def discover_gemini_models(api_key: str) -> list[str]:
+    defaults = [
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-flash-latest",
+    ]
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        valid = []
+        for m in data.get("models", []):
+            methods = m.get("supportedGenerationMethods", [])
+            name = m.get("name", "").replace("models/", "")
+            if "generateContent" in methods and "flash" in name.lower() and "tts" not in name.lower() and "image" not in name.lower():
+                valid.append(name)
+        # Prioritize 3.1 / 2.5 / 2.0 flash models
+        prioritized = [m for m in defaults if m in valid] + [m for m in valid if m not in defaults]
+        return prioritized or defaults
+    except Exception:
+        return defaults
 
-def get_model_client(model_name: str = "gemini-3.1-flash-lite") -> OpenAIChatCompletionClient:
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY environment variable is not set.")
-    api_key = api_key.strip()
+def get_model_client(model_name: str, api_key: str) -> OpenAIChatCompletionClient:
     return OpenAIChatCompletionClient(
         model=model_name,
         api_key=api_key,
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        max_retries=3,
+        max_retries=2,
         model_info={
             "vision": True,
             "function_calling": True,
@@ -72,18 +87,22 @@ def get_model_client(model_name: str = "gemini-3.1-flash-lite") -> OpenAIChatCom
     )
 
 async def run_with_fallback(runner_fn):
+    api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY environment variable is not set.")
+
+    models = discover_gemini_models(api_key)
     last_err = None
-    for model_name in CANDIDATE_MODELS:
-        client = get_model_client(model_name)
+    for model_name in models[:5]:
+        client = get_model_client(model_name, api_key)
         try:
             return await runner_fn(client)
         except Exception as e:
             last_err = e
             traceback.print_exc()
             err_str = str(e)
-            # Retry next model if model name is unsupported or temporarily overloaded (503/429)
             if any(code in err_str for code in ["404", "400", "503", "429", "not found", "UNAVAILABLE"]):
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(1.0)
                 continue
             raise
         finally:
